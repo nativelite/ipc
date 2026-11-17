@@ -316,6 +316,11 @@ pub fn request_held(addr: &str, req: &str, hold: std::time::Duration) -> io::Res
 }
 
 pub use hold::Ticket;
+
+/// A same-user byte-stream endpoint, unix only: see
+/// [`StreamListener`](sys_unix::StreamListener).
+#[cfg(unix)]
+pub use sys_unix::{connect_stream, StreamListener};
 /// How long a server holds a parked request before refusing it; what a client
 /// of such a verb passes to [`request_held`].
 pub const HOLD_DEADLINE: std::time::Duration = wire::HOLD_DEADLINE;

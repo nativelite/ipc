@@ -327,6 +327,62 @@ fn clear_stale(path: &Path) -> io::Result<()> {
     }
 }
 
+/// Bind a unix-domain socket at `path` the hardened way, for both kinds of
+/// listener: a path that fits `sun_path`, a stale socket cleared and a live
+/// one refused ([`clear_stale`]), and the socket file `0600` or no socket at
+/// all. Blocking; the caller sets what it needs.
+fn bind_socket(path: &Path) -> io::Result<UnixListener> {
+    // A unix-domain socket path must fit in `sockaddr_un.sun_path`, which
+    // holds fewer bytes on macOS/BSD (104, incl. the NUL) than on Linux
+    // (108). macOS's per-user `$TMPDIR` (`/var/folders/…`) is long, so
+    // guard explicitly and fail with an actionable message rather than a
+    // cryptic OS error from deep inside `UnixListener::bind`.
+    const SUN_PATH_MAX: usize = if cfg!(any(target_os = "linux", target_os = "android")) {
+        108
+    } else {
+        104
+    };
+    // `>=`: one byte of `sun_path` is reserved for the trailing NUL.
+    if path.as_os_str().len() >= SUN_PATH_MAX {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "control-socket path is {} bytes, over the {}-byte \
+                     unix-domain socket limit on this platform: {}",
+                path.as_os_str().len(),
+                SUN_PATH_MAX,
+                path.display()
+            ),
+        ));
+    }
+    // A stale socket file from a crashed prior run would block the bind;
+    // a live server's must stay where it is.
+    clear_stale(path)?;
+    let listener = UnixListener::bind(path)?;
+    // Owner-only (0600) so the socket file itself is not connectable by
+    // other users — defense in depth beneath the per-connection uid check.
+    //
+    // The result used to be discarded. A defense that silently does not
+    // apply is worse than none, because everything above it assumes it
+    // held: if the mode cannot be set, the socket is world-connectable and
+    // atrium would have carried on serving on it. Refuse to bind instead,
+    // and take the socket file with us so nothing is left listening.
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(e) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
+            let _ = std::fs::remove_file(path);
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "refusing to serve on {}: could not restrict it to this user ({e})",
+                    path.display()
+                ),
+            ));
+        }
+    }
+    Ok(listener)
+}
+
 pub struct Listener {
     listener: UnixListener,
     path: PathBuf,
@@ -377,56 +433,8 @@ impl Listener {
 
     fn bind_with(addr: &str, wake: Option<Wake>) -> io::Result<Listener> {
         let path = PathBuf::from(addr);
-        // A unix-domain socket path must fit in `sockaddr_un.sun_path`, which
-        // holds fewer bytes on macOS/BSD (104, incl. the NUL) than on Linux
-        // (108). macOS's per-user `$TMPDIR` (`/var/folders/…`) is long, so
-        // guard explicitly and fail with an actionable message rather than a
-        // cryptic OS error from deep inside `UnixListener::bind`.
-        const SUN_PATH_MAX: usize = if cfg!(any(target_os = "linux", target_os = "android")) {
-            108
-        } else {
-            104
-        };
-        // `>=`: one byte of `sun_path` is reserved for the trailing NUL.
-        if path.as_os_str().len() >= SUN_PATH_MAX {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "control-socket path is {} bytes, over the {}-byte \
-                     unix-domain socket limit on this platform: {}",
-                    path.as_os_str().len(),
-                    SUN_PATH_MAX,
-                    path.display()
-                ),
-            ));
-        }
-        // A stale socket file from a crashed prior run would block the bind;
-        // a live server's must stay where it is.
-        clear_stale(&path)?;
-        let listener = UnixListener::bind(&path)?;
+        let listener = bind_socket(&path)?;
         listener.set_nonblocking(true)?;
-        // Owner-only (0600) so the socket file itself is not connectable by
-        // other users — defense in depth beneath the per-connection uid check.
-        //
-        // The result used to be discarded. A defense that silently does not
-        // apply is worse than none, because everything above it assumes it
-        // held: if the mode cannot be set, the socket is world-connectable and
-        // atrium would have carried on serving on it. Refuse to bind instead,
-        // and take the socket file with us so nothing is left listening.
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if let Err(e) = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
-            {
-                let _ = std::fs::remove_file(&path);
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!(
-                        "refusing to serve on {}: could not restrict it to this user ({e})",
-                        path.display()
-                    ),
-                ));
-            }
-        }
         let ident = socket_ident(&path);
         // The accept thread, if asked for: it needs the socket blocking, and
         // a failure to start it is a failure to bind (the caller asked to be
@@ -1067,4 +1075,76 @@ fn read_reply(
             return Err(unfinished_reply());
         }
     }
+}
+
+/// A listener for a byte stream rather than a request line: what a session
+/// hands a terminal it is attached to (atrium's `attach`). The socket is bound
+/// exactly as [`Listener`]'s is (see [`bind_socket`]: `0600`, a live address
+/// refused, a stale one cleared), and [`StreamListener::accept`] hands out only
+/// connections whose peer is this user; anything else is closed unread. What
+/// flows over an accepted stream, and who may use it, is the caller's: the
+/// same-user non-goal of the crate docs holds here too.
+pub struct StreamListener {
+    listener: UnixListener,
+    path: PathBuf,
+    ident: Option<(u64, u64)>,
+}
+
+impl StreamListener {
+    /// Bind `addr` (a socket path).
+    pub fn bind(addr: &str) -> io::Result<StreamListener> {
+        let path = PathBuf::from(addr);
+        let listener = bind_socket(&path)?;
+        let ident = socket_ident(&path);
+        Ok(StreamListener {
+            listener,
+            path,
+            ident,
+        })
+    }
+
+    /// The path bound.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Wait for the next connection from this user. Peers of another uid, or
+    /// whose uid cannot be read, are closed and the wait goes on. An error is
+    /// the listening socket's own. A connection handed out may close having
+    /// sent nothing: a client that gave up, or another binder's probe (see
+    /// [`clear_stale`]); the caller reads it like any other.
+    pub fn accept(&self) -> io::Result<UnixStream> {
+        loop {
+            let (stream, _) = match self.listener.accept() {
+                Ok(c) => c,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
+            // SAFETY: geteuid takes no arguments and cannot fail.
+            if peer_uid(stream.as_raw_fd()) == Some(unsafe { geteuid() }) {
+                return Ok(stream);
+            }
+        }
+    }
+
+    /// Stop a thread parked in [`accept`](Self::accept): one connect from
+    /// here, which `accept` returns like any other (the caller then sees its
+    /// own stop flag).
+    pub fn wake(&self) {
+        let _ = UnixStream::connect(&self.path);
+    }
+}
+
+impl Drop for StreamListener {
+    fn drop(&mut self) {
+        // As for `Listener`: only a path that still names our socket.
+        if self.ident.is_none() || socket_ident(&self.path) == self.ident {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// The client of a [`StreamListener`]: connect to `addr`.
+pub fn connect_stream(addr: &str) -> io::Result<UnixStream> {
+    UnixStream::connect(addr)
 }

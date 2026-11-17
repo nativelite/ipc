@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-11-17
+
+### Added
+- **`StreamListener` / `connect_stream` (unix)**: a same-user byte-stream
+  endpoint beside the request/reply `Listener`, for a caller that must stream
+  (atrium's `attach`: a terminal's keys in, a session's screen out). Bound the
+  way `Listener` is (one shared `bind_socket`: path length checked, a live
+  address refused, a stale one cleared, the socket `0600` or no socket), and
+  `accept` hands out only connections whose peer uid is this user's. What
+  flows over it, and who may use it, is the caller's: the same-user non-goal
+  holds. Not on Windows yet.
+
 ## [0.2.2] - 2026-11-15
 
 ### Added

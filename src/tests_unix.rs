@@ -1121,3 +1121,55 @@ fn a_bind_over_a_regular_file_is_refused_and_the_file_survives() {
     assert!(!endpoint_live(&addr));
     let _ = std::fs::remove_file(&addr);
 }
+
+/// The stream listener: bound `0600`, refuses a live address, hands out this
+/// user's connection as a plain byte stream both ways, and its `wake` returns
+/// a parked `accept`; the socket file goes with it.
+#[test]
+fn a_stream_listener_is_owner_only_and_carries_bytes_both_ways() {
+    use std::io::{Read, Write};
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::Arc;
+    let addr = test_addr(0x5717);
+    let l = Arc::new(StreamListener::bind(&addr).expect("bind"));
+    let mode = std::fs::metadata(&addr).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    assert_eq!(
+        StreamListener::bind(&addr).err().map(|e| e.kind()),
+        Some(io::ErrorKind::AddrInUse),
+        "a live address is not taken over"
+    );
+    // That refusal was decided by a probe connect, which is a connection
+    // like any other: it closes having sent nothing.
+    let mut probe = l.accept().expect("the probe");
+    assert_eq!(probe.read(&mut [0u8; 1]).unwrap(), 0);
+    let client = thread::spawn({
+        let addr = addr.clone();
+        move || {
+            let mut c = connect_stream(&addr).unwrap();
+            c.write_all(b"\x00keys\x01").unwrap();
+            let mut back = [0u8; 4];
+            c.read_exact(&mut back).unwrap();
+            back
+        }
+    });
+    let mut s = l.accept().expect("this user's connection is accepted");
+    let mut got = [0u8; 6];
+    s.read_exact(&mut got).unwrap();
+    assert_eq!(&got, b"\x00keys\x01", "binary-safe");
+    s.write_all(b"\xffout").unwrap();
+    assert_eq!(&client.join().unwrap(), b"\xffout");
+
+    let parked = thread::spawn({
+        let l = l.clone();
+        move || l.accept().is_ok()
+    });
+    thread::sleep(Duration::from_millis(50));
+    l.wake();
+    assert!(parked.join().unwrap(), "wake returns a parked accept");
+    drop(l);
+    assert!(
+        !std::path::Path::new(&addr).exists(),
+        "the socket file goes with it"
+    );
+}
